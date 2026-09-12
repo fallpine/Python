@@ -25,6 +25,13 @@ VALIDATION_WARNING_PATTERNS = (
     re.compile(r"`?--allow-warnings`?", re.IGNORECASE),
 )
 
+TRUNK_VERSION_PATTERN = re.compile(r"^\s*-\s+(\S+)\s+\(", re.MULTILINE)
+TRUNK_NOT_FOUND_PATTERNS = (
+    re.compile(r"unable to find a pod", re.IGNORECASE),
+    re.compile(r"no pod (?:was )?found", re.IGNORECASE),
+    re.compile(r"pod not found", re.IGNORECASE),
+)
+
 
 @dataclass(frozen=True)
 class PodspecMetadata:
@@ -355,14 +362,36 @@ def read_podspec_metadata(
     return metadata
 
 
-def ensure_git_repository(runner: CommandRunner, repo_dir: Path) -> None:
+def resolve_git_repository(runner: CommandRunner, search_dir: Path) -> Path:
     result = runner.run(
-        ["git", "rev-parse", "--is-inside-work-tree"],
-        cwd=repo_dir,
+        ["git", "rev-parse", "--show-toplevel"],
+        cwd=search_dir,
+        check=False,
         stage="检查 Git 仓库",
     )
-    if result.stdout.strip() != "true":
+    if result.returncode != 0 or not result.stdout.strip():
         raise ReleaseError("podspec 所在目录不在 Git 工作区中，无法继续发布。")
+    repo_dir = Path(result.stdout.strip()).resolve()
+    print_success(f"已识别 Git 仓库根目录: {repo_dir}")
+    return repo_dir
+
+
+def ensure_release_files(repo_dir: Path) -> None:
+    missing_files = [name for name in ("README.md", "LICENSE") if not (repo_dir / name).is_file()]
+    if missing_files:
+        raise ReleaseError(
+            "Git 仓库根目录缺少发布所需文件: " + ", ".join(missing_files)
+        )
+    print_success("已确认仓库根目录包含 README.md 和 LICENSE。")
+
+
+def ensure_version_matches_tag(metadata: PodspecMetadata) -> None:
+    if metadata.version != metadata.tag:
+        raise ReleaseError(
+            "podspec 的 `version` 与 `source.tag` 必须完全一致，"
+            f"当前 version={metadata.version}, tag={metadata.tag}。"
+        )
+    print_success(f"Podspec 版本与 Git tag 完全一致: {metadata.version}")
 
 
 def ensure_git_clean_and_synced(
@@ -370,7 +399,6 @@ def ensure_git_clean_and_synced(
     runner: CommandRunner,
     repo_dir: Path,
 ) -> RepositoryInfo:
-    ensure_git_repository(runner, repo_dir)
     status = runner.run(
         ["git", "status", "--porcelain"], cwd=repo_dir, stage="检查工作区状态"
     )
@@ -434,6 +462,46 @@ def ensure_trunk_logged_in(runner: CommandRunner, working_dir: Path) -> None:
             message += f"\n\n原始错误:\n{result.stderr.rstrip()}"
         raise ReleaseError(message)
     print_success("已确认 CocoaPods Trunk 登录状态正常。")
+
+
+def ensure_version_not_published(
+    *, runner: CommandRunner, metadata: PodspecMetadata, working_dir: Path
+) -> None:
+    command = ["pod", "trunk", "info", metadata.name, "--no-ansi"]
+    result = runner.run(
+        command,
+        cwd=working_dir,
+        check=False,
+        stage="检查 CocoaPods Trunk 已发布版本",
+    )
+    output = "\n".join((result.stdout, result.stderr))
+    if result.returncode != 0:
+        if any(pattern.search(output) for pattern in TRUNK_NOT_FOUND_PATTERNS):
+            print_success(f"CocoaPods Trunk 中尚无 `{metadata.name}`，版本可以发布。")
+            return
+        raise ReleaseError(
+            build_command_error(
+                "检查 CocoaPods Trunk 已发布版本",
+                format_command(command),
+                result,
+            )
+        )
+    published_versions = set(TRUNK_VERSION_PATTERN.findall(output))
+    if not published_versions:
+        raise ReleaseError(
+            "[检查 CocoaPods Trunk 已发布版本] 命令执行成功，"
+            "但无法解析任何已发布版本，已停止发布。\n"
+            f"命令: {format_command(command)}\n"
+            f"原始输出:\n{output.rstrip() or '(无输出)'}"
+        )
+    if metadata.version in published_versions:
+        raise ReleaseError(
+            f"CocoaPods Trunk 已存在 `{metadata.name}` {metadata.version}，"
+            "同一版本不能重复发布，请更新版本号。"
+        )
+    print_success(
+        f"CocoaPods Trunk 尚未发布 `{metadata.name}` {metadata.version}。"
+    )
 
 
 def ensure_valid_tag(
@@ -509,10 +577,12 @@ def lint_podspec(
     *,
     runner: CommandRunner,
     podspec_path: Path,
+    local: bool,
     quick: bool,
     allow_warnings: bool = False,
 ) -> bool:
-    command = ["pod", "spec", "lint", str(podspec_path)]
+    lint_type = "lib" if local else "spec"
+    command = ["pod", lint_type, "lint", str(podspec_path)]
     if quick:
         command.append("--quick")
     if runner.verbose:
@@ -521,10 +591,16 @@ def lint_podspec(
         runner,
         command,
         cwd=podspec_path.parent,
-        stage="执行 pod spec lint --quick" if quick else "执行 pod spec lint",
+        stage=(
+            f"执行 pod {lint_type} lint --quick"
+            if quick
+            else f"执行 pod {lint_type} lint"
+        ),
         allow_warnings=allow_warnings,
     )
-    print_success("podspec 快速校验通过。" if quick else "podspec 完整校验通过。")
+    source_description = "本地工作区" if local else "远端 Git tag"
+    validation_description = "快速校验" if quick else "完整校验"
+    print_success(f"podspec {source_description}{validation_description}通过。")
     return result
 
 
@@ -543,7 +619,7 @@ def confirm_release(
     print(f"远端 tag: {'已存在' if tag_state.remote_commit else '待推送'}")
     print("================================")
     confirmed = confirm_input(
-        prompt="确认执行完整校验并发布到 CocoaPods Trunk？[y/N]: ",
+        prompt="本地完整校验已通过，确认创建/推送 tag 并发布到 CocoaPods Trunk？[y/N]: ",
         cancelled_message="用户取消了正式发布确认。",
         non_interactive_message="当前环境无法交互确认；如需无人值守发布，请显式传入 `--yes`。",
     )
@@ -596,7 +672,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="执行环境、Git、tag 和 pod spec lint --quick 检查，不修改或发布。",
+        help="执行全部发布前检查及 pod lib lint --quick，不创建 tag 或发布。",
     )
     parser.add_argument("--verbose", action="store_true", help="实时输出子命令的详细日志。")
     parser.add_argument("--yes", action="store_true", help="跳过正式发布前的交互确认。")
@@ -611,18 +687,28 @@ def main(argv: Optional[List[str]] = None) -> int:
     remote_tag_pushed = False
     try:
         podspec_path = resolve_podspec(args.podspec, working_dir)
-        repo_dir = podspec_path.parent
         ensure_command_available("git", runner, working_dir)
         ensure_command_available("pod", runner, working_dir)
         metadata = read_podspec_metadata(runner=runner, podspec_path=podspec_path)
+        repo_dir = resolve_git_repository(runner, podspec_path.parent)
         repository = ensure_git_clean_and_synced(runner=runner, repo_dir=repo_dir)
         ensure_trunk_logged_in(runner, repo_dir)
+        ensure_release_files(repo_dir)
+        ensure_version_matches_tag(metadata)
+        ensure_version_not_published(
+            runner=runner, metadata=metadata, working_dir=repo_dir
+        )
         ensure_valid_tag(runner=runner, tag=metadata.tag, repo_dir=repo_dir)
         tag_state = inspect_tag_state(
             runner=runner, tag=metadata.tag, repository=repository, repo_dir=repo_dir
         )
         if args.dry_run:
-            lint_podspec(runner=runner, podspec_path=podspec_path, quick=True)
+            lint_podspec(
+                runner=runner,
+                podspec_path=podspec_path,
+                local=True,
+                quick=True,
+            )
             print_success("dry-run 完成；未创建 tag，也未发布 Pod。")
             print_summary(
                 podspec_path=podspec_path,
@@ -632,6 +718,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                 command_log=runner.command_log,
             )
             return 0
+        allow_warnings = lint_podspec(
+            runner=runner,
+            podspec_path=podspec_path,
+            local=True,
+            quick=False,
+        )
         if not args.yes:
             confirm_release(metadata=metadata, repository=repository, tag_state=tag_state)
         if tag_state.local_commit is None and tag_state.remote_commit is None:
@@ -646,7 +738,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             )
             remote_tag_pushed = True
             print_success(f"已推送 Git tag `{metadata.tag}` 到 `{repository.remote}`。")
-        allow_warnings = lint_podspec(runner=runner, podspec_path=podspec_path, quick=False)
+        allow_warnings = lint_podspec(
+            runner=runner,
+            podspec_path=podspec_path,
+            local=False,
+            quick=False,
+            allow_warnings=allow_warnings,
+        )
         push_to_trunk(
             runner=runner, podspec_path=podspec_path, allow_warnings=allow_warnings
         )
