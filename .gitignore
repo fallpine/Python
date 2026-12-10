@@ -1,0 +1,45 @@
+# macOS
+.DS_Store
+._*
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+
+# Python 虚拟环境
+.venv/
+venv/
+env/
+ENV/
+
+# 构建与打包产物
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# 测试与工具缓存
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+
+# 本地环境配置
+.env
+.env.*
+!.env.example
+!.env.sample
+
+# 签名文件及密码配置
+*.jks
+*.keystore
+key.properties
+
+# 编辑器临时文件
+*.swp
+*.swo
+*~
